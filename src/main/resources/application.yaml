@@ -1,0 +1,29 @@
+
+spring:
+  application:
+    name: railreserve
+
+  datasource:
+    url: ${DB_URL:jdbc:mysql://localhost:3307/railreserve}
+    username: ${DB_USERNAME:railreserve_app}
+    password: ${DB_PASSWORD}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      connection-init-sql: "SET time_zone = '+05:30'"
+
+  jpa:
+    hibernate:
+      ddl-auto: none
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.MySQLDialect
+    show-sql: false
+    open-in-view: false
+
+  flyway:
+    baseline-on-migrate: true
+    baseline-version: 1
+
+security:
+  jwt:
+    secret: ${SECURITY_JWT_SECRET}
