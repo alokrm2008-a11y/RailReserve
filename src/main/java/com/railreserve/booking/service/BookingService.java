@@ -5,10 +5,12 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.railreserve.booking.dto.BookingRequest;
@@ -73,13 +75,40 @@ public class BookingService {
         this.fareCalculationService = fareCalculationService;
     }
 
-    @Transactional
-    public BookingResponse createBooking(BookingRequest request) {
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public BookingResponse createBooking(
+            BookingRequest request,
+            String authenticatedEmail) {
 
         // 1. Validate the incoming request.
         validateRequest(request);
 
-        // 2. Acquire the inventory lock before checking seat availability.
+        // 2. Resolve booking owner from authenticated identity.
+        if (authenticatedEmail == null || authenticatedEmail.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Authenticated user identity is required"
+            );
+        }
+
+        String normalizedEmail = authenticatedEmail
+                .trim()
+                .toLowerCase(Locale.ROOT);
+
+        User user = userRepository.findByEmail(normalizedEmail)
+                .orElseThrow(() ->
+                        new IllegalArgumentException(
+                                "Authenticated user not found"
+                        )
+                );
+
+        if (user.getStatus() == null
+                || !"ACTIVE".equalsIgnoreCase(user.getStatus().name())) {
+            throw new IllegalArgumentException(
+                    "User account is not active"
+            );
+        }
+
+        // 3. Acquire the inventory lock before checking seat availability.
         RunInventoryControl inventory =
                 inventoryRepository.findByTrainRunIdForUpdate(
                         request.getTrainRunId()
@@ -93,19 +122,6 @@ public class BookingService {
         if (inventory.getTrainRunId() == null) {
             throw new IllegalStateException(
                     "Invalid inventory control record"
-            );
-        }
-
-        // 3. Load and validate the user.
-        User user = userRepository.findById(request.getUserId())
-                .orElseThrow(() ->
-                        new IllegalArgumentException("User not found")
-                );
-
-        if (user.getStatus() == null
-                || !"ACTIVE".equalsIgnoreCase(user.getStatus().name())) {
-            throw new IllegalArgumentException(
-                    "User account is not active"
             );
         }
 
@@ -171,7 +187,7 @@ public class BookingService {
 
         // 8. Save the booking to obtain its database ID.
         booking = bookingRepository.save(booking);
-   
+
         LocalDateTime now = LocalDateTime.now();
         LocalDateTime expiresAt =
                 now.plusMinutes(HOLD_DURATION_MINUTES);
@@ -294,8 +310,7 @@ public class BookingService {
             );
         }
 
-        if (request.getUserId() == null
-                || request.getTrainRunId() == null
+        if (request.getTrainRunId() == null
                 || request.getSourceRouteStopId() == null
                 || request.getDestinationRouteStopId() == null) {
             throw new IllegalArgumentException(

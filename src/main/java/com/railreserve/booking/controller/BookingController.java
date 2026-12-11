@@ -7,6 +7,7 @@ import com.railreserve.booking.service.BookingService;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
@@ -21,10 +22,13 @@ public class BookingController {
 
     @PostMapping
     public ResponseEntity<BookingResponse> createBooking(
-            @RequestBody BookingRequest request) {
+            @RequestBody BookingRequest request,
+            Authentication authentication) {
+
+        String authenticatedEmail = authentication.getName();
 
         BookingResponse response =
-                bookingService.createBooking(request);
+                bookingService.createBooking(request, authenticatedEmail);
 
         return ResponseEntity
                 .status(HttpStatus.CREATED)

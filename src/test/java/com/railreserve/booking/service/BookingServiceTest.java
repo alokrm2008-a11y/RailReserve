@@ -4,16 +4,16 @@ package com.railreserve.booking.service;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.math.BigDecimal;
-import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -25,13 +25,12 @@ import com.railreserve.booking.dto.BookingRequest;
 import com.railreserve.booking.dto.BookingResponse;
 import com.railreserve.booking.dto.PassengerRequest;
 import com.railreserve.booking.entity.Booking;
+import com.railreserve.booking.entity.BookingPassenger;
 import com.railreserve.booking.enums.PassengerGender;
 import com.railreserve.booking.repository.BookingPassengerRepository;
 import com.railreserve.booking.repository.BookingRepository;
 import com.railreserve.inventory.entity.SeatAssignment;
-import com.railreserve.inventory.enums.SeatAssignmentStatus;
 import com.railreserve.inventory.repository.SeatAssignmentRepository;
-import com.railreserve.train.entity.Seat;
 import com.railreserve.train.repository.SeatRepository;
 
 import jakarta.persistence.EntityManager;
@@ -42,6 +41,12 @@ import org.springframework.transaction.support.TransactionTemplate;
 @SpringBootTest
 @Transactional
 class BookingServiceTest {
+
+    private static final String TEST_USER_EMAIL =
+            "railreserve.test@example.com";
+
+    private static final Long TEST_TRAIN_ID = 1L;
+    private static final Long TEST_TRAIN_RUN_ID = 1L;
 
     @Autowired
     private BookingService bookingService;
@@ -57,7 +62,7 @@ class BookingServiceTest {
 
     @Autowired
     private SeatAssignmentRepository seatAssignmentRepository;
-    
+
     @Autowired
     private EntityManager entityManager;
 
@@ -87,8 +92,7 @@ class BookingServiceTest {
 
         BookingRequest request = new BookingRequest();
 
-        request.setUserId(1L);
-        request.setTrainRunId(1L);
+        request.setTrainRunId(TEST_TRAIN_RUN_ID);
         request.setSourceRouteStopId(sourceStopId);
         request.setDestinationRouteStopId(destinationStopId);
         request.setPassengers(passengers);
@@ -97,72 +101,109 @@ class BookingServiceTest {
     }
 
     /*
-     * Finds an active seat belonging to train run 1's train
-     * that has no overlapping confirmed assignment or active hold
-     * for route segment 1 -> 2.
+     * Creates a dedicated coach and seat for booking tests.
      */
+    private Long createDedicatedTestSeat() {
 
-private Long findAvailableTestSeat() {
+        TransactionTemplate transactionTemplate =
+                new TransactionTemplate(transactionManager);
 
-    TransactionTemplate transactionTemplate =
-            new TransactionTemplate(transactionManager);
+        return transactionTemplate.execute(transactionStatus -> {
 
-    return transactionTemplate.execute(transactionStatus -> {
+            String coachNumber = "T" + UUID.randomUUID()
+                    .toString()
+                    .replace("-", "")
+                    .substring(0, 8);
 
-        LocalDateTime now = LocalDateTime.now();
+            entityManager.createNativeQuery("""
+                    INSERT INTO coaches
+                        (train_id, coach_number, class_type,
+                         seat_capacity, status)
+                    VALUES
+                        (:trainId, :coachNumber, 'SL', 1, 'ACTIVE')
+                    """)
+                    .setParameter("trainId", TEST_TRAIN_ID)
+                    .setParameter("coachNumber", coachNumber)
+                    .executeUpdate();
 
-        // Fetch only seat IDs. No lazy Coach or Train entities
-        // need to be initialized.
-        List<Long> seatIds = entityManager.createQuery(
-                """
-                SELECT s.id
-                FROM Seat s
-                WHERE s.coach.train.id = :trainId
-                  AND s.status = :activeStatus
-                  AND s.coach.status = :activeStatus
-                ORDER BY s.id
-                """,
-                Long.class
-        )
-        .setParameter("trainId", 1L)
-        .setParameter("activeStatus", "ACTIVE")
-        .getResultList();
+            Number coachId = (Number) entityManager
+                    .createNativeQuery("SELECT LAST_INSERT_ID()")
+                    .getSingleResult();
 
-        for (Long seatId : seatIds) {
+            entityManager.createNativeQuery("""
+                    INSERT INTO seats
+                        (coach_id, seat_number, status)
+                    VALUES
+                        (:coachId, '1', 'ACTIVE')
+                    """)
+                    .setParameter("coachId", coachId.longValue())
+                    .executeUpdate();
 
-            long conflicts =
-                    seatAssignmentRepository.countOverlappingAssignments(
-                            1L,
-                            seatId,
-                            1,
-                            2,
-                            now,
-                            SeatAssignmentStatus.CONFIRMED,
-                            SeatAssignmentStatus.HELD
-                    );
+            Number seatId = (Number) entityManager
+                    .createNativeQuery("SELECT LAST_INSERT_ID()")
+                    .getSingleResult();
 
-            if (conflicts == 0) {
-                System.out.println(
-                        "Available test seat selected: " + seatId
-                );
+            System.out.println(
+                    "Dedicated test coach created: " + coachId
+            );
 
-                return seatId;
-            }
+            System.out.println(
+                    "Dedicated test seat created: " + seatId
+            );
+
+            return seatId.longValue();
+        });
+    }
+
+    /*
+     * Removes only the dedicated seat and coach created by
+     * createDedicatedTestSeat().
+     */
+    private void cleanupDedicatedTestSeat(Long seatId) {
+
+        if (seatId == null) {
+            return;
         }
 
-        throw new AssertionError(
-                "No available active seat found for train run 1 "
-                        + "and route segment 1 -> 2."
-        );
-    });
-}
+        TransactionTemplate transactionTemplate =
+                new TransactionTemplate(transactionManager);
 
+        transactionTemplate.executeWithoutResult(transactionStatus -> {
+
+            Number coachId = (Number) entityManager
+                    .createNativeQuery("""
+                            SELECT coach_id
+                            FROM seats
+                            WHERE id = :seatId
+                            """)
+                    .setParameter("seatId", seatId)
+                    .getSingleResult();
+
+            entityManager.createNativeQuery("""
+                    DELETE FROM seats
+                    WHERE id = :seatId
+                    """)
+                    .setParameter("seatId", seatId)
+                    .executeUpdate();
+
+            entityManager.createNativeQuery("""
+                    DELETE FROM coaches
+                    WHERE id = :coachId
+                    """)
+                    .setParameter("coachId", coachId.longValue())
+                    .executeUpdate();
+
+            System.out.println(
+                    "Dedicated test seat and coach cleaned up."
+            );
+        });
+    }
 
     /*
      * Deletes only records belonging to the booking created
      * by the concurrency test.
      *
-     * Deletion order respects the foreign-key relationships:
+     * Deletion order:
      * seat_assignments -> booking_passengers -> bookings.
      */
     private void cleanupTestBooking(Long bookingId) {
@@ -171,13 +212,12 @@ private Long findAvailableTestSeat() {
             return;
         }
 
-        List<com.railreserve.booking.entity.BookingPassenger> passengers =
+        List<BookingPassenger> passengers =
                 bookingPassengerRepository.findByBooking_Id(bookingId);
 
         List<SeatAssignment> assignments = new ArrayList<>();
 
-        for (com.railreserve.booking.entity.BookingPassenger passenger
-                : passengers) {
+        for (BookingPassenger passenger : passengers) {
 
             assignments.addAll(
                     seatAssignmentRepository
@@ -196,57 +236,77 @@ private Long findAvailableTestSeat() {
         bookingRepository.deleteById(bookingId);
     }
 
+    /*
+     * Uses the authenticated test user's email as the booking owner.
+     * The request itself does not supply a user ID.
+     */
+    private BookingResponse createBookingAsTestUser(
+            BookingRequest request) {
+
+        return bookingService.createBooking(
+                request,
+                TEST_USER_EMAIL
+        );
+    }
 
     @Test
     void shouldCreateBookingSuccessfully() {
 
-    	// Dynamically select a seat that is available
-    	// for the requested journey segment.
-    	Long availableSeatId = findAvailableTestSeat();
+        Long availableSeatId = createDedicatedTestSeat();
 
-    	PassengerRequest passenger = createPassenger(
-            	"Test Passenger Success",
-            	22,
-            	PassengerGender.MALE,
-            	availableSeatId
-    		);
+        PassengerRequest passenger = createPassenger(
+                "Test Passenger Success",
+                22,
+                PassengerGender.MALE,
+                availableSeatId
+        );
 
-    	BookingRequest request = createRequest(
-            	1L,
-            	2L,
-            	List.of(passenger)
-    		);
+        BookingRequest request = createRequest(
+                1L,
+                2L,
+                List.of(passenger)
+        );
 
-    	BookingResponse response = bookingService.createBooking(request);
+        BookingResponse response =
+                createBookingAsTestUser(request);
 
-    	assertNotNull(response);
-    	assertNotNull(response.getBookingId());
-    	assertNotNull(response.getPnr());
+        assertNotNull(response);
+        assertNotNull(response.getBookingId());
+        assertNotNull(response.getPnr());
 
-    	assertEquals("PENDING_PAYMENT", response.getBookingStatus());
-    	assertEquals("INR", response.getCurrency());
+        assertEquals(
+                "PENDING_PAYMENT",
+                response.getBookingStatus()
+        );
 
-    	assertTrue(
-            	response.getTotalFare().compareTo(BigDecimal.ZERO) > 0
-    		);
+        assertEquals("INR", response.getCurrency());
 
-    	Booking savedBooking = bookingRepository
-    			.findByPnr(response.getPnr())
-    			.orElseThrow();
-    
-    	assertEquals(response.getBookingId(), savedBooking.getId());
+        assertTrue(
+                response.getTotalFare().compareTo(BigDecimal.ZERO) > 0
+        );
 
-    	long passengerCount = bookingPassengerRepository
-    			.countByBooking_Id(savedBooking.getId());
+        Booking savedBooking = bookingRepository
+                .findByPnr(response.getPnr())
+                .orElseThrow();
 
-    	assertEquals(1, passengerCount);
+        assertEquals(
+                response.getBookingId(),
+                savedBooking.getId()
+        );
 
-    	System.out.println("===== SUCCESSFUL BOOKING TEST =====");
-    	System.out.println("Booking ID: " + response.getBookingId());
-    	System.out.println("PNR: " + response.getPnr());
-    	System.out.println("Selected Seat ID: " + availableSeatId);
-    	System.out.println("Status: " + response.getBookingStatus());
-    	System.out.println("Fare: " + response.getTotalFare());
+        long passengerCount =
+                bookingPassengerRepository.countByBooking_Id(
+                        savedBooking.getId()
+                );
+
+        assertEquals(1, passengerCount);
+
+        System.out.println("===== SUCCESSFUL BOOKING TEST =====");
+        System.out.println("Booking ID: " + response.getBookingId());
+        System.out.println("PNR: " + response.getPnr());
+        System.out.println("Selected Seat ID: " + availableSeatId);
+        System.out.println("Status: " + response.getBookingStatus());
+        System.out.println("Fare: " + response.getTotalFare());
     }
 
     @Test
@@ -267,10 +327,12 @@ private Long findAvailableTestSeat() {
 
         IllegalStateException exception = assertThrows(
                 IllegalStateException.class,
-                () -> bookingService.createBooking(request)
+                () -> createBookingAsTestUser(request)
         );
 
-        assertTrue(exception.getMessage().contains("unavailable"));
+        assertTrue(
+                exception.getMessage().contains("unavailable")
+        );
 
         System.out.println("===== OCCUPIED SEAT TEST =====");
         System.out.println("Correctly rejected occupied seat.");
@@ -292,11 +354,16 @@ private Long findAvailableTestSeat() {
                 List.of(passenger)
         );
 
-        BookingResponse response = bookingService.createBooking(request);
+        BookingResponse response =
+                createBookingAsTestUser(request);
 
         assertNotNull(response);
         assertNotNull(response.getBookingId());
-        assertEquals("PENDING_PAYMENT", response.getBookingStatus());
+
+        assertEquals(
+                "PENDING_PAYMENT",
+                response.getBookingStatus()
+        );
 
         System.out.println("===== ADJACENT SEGMENT TEST =====");
         System.out.println("Booking ID: " + response.getBookingId());
@@ -328,10 +395,12 @@ private Long findAvailableTestSeat() {
 
         IllegalArgumentException exception = assertThrows(
                 IllegalArgumentException.class,
-                () -> bookingService.createBooking(request)
+                () -> createBookingAsTestUser(request)
         );
 
-        assertTrue(exception.getMessage().contains("more than once"));
+        assertTrue(
+                exception.getMessage().contains("more than once")
+        );
 
         System.out.println("===== DUPLICATE SEAT TEST =====");
         System.out.println("Correctly rejected duplicate seat selection.");
@@ -343,8 +412,8 @@ private Long findAvailableTestSeat() {
 
         int numberOfRequests = 2;
 
-        // Select a seat dynamically instead of reusing seat ID 3.
-        Long testSeatId = findAvailableTestSeat();
+        // Create and commit a dedicated seat before starting workers.
+        Long testSeatId = createDedicatedTestSeat();
 
         System.out.println("===== CONCURRENCY TEST SETUP =====");
         System.out.println("Selected test seat ID: " + testSeatId);
@@ -362,7 +431,9 @@ private Long findAvailableTestSeat() {
         AtomicInteger rejectedCount = new AtomicInteger(0);
         AtomicInteger unexpectedFailureCount = new AtomicInteger(0);
 
-        AtomicLong successfulBookingId = new AtomicLong(-1L);
+        // Track every successful booking, not just the last one.
+        ConcurrentLinkedQueue<Long> successfulBookingIds =
+                new ConcurrentLinkedQueue<>();
 
         List<Future<?>> futures = new ArrayList<>();
 
@@ -400,9 +471,11 @@ private Long findAvailableTestSeat() {
                         );
 
                         BookingResponse response =
-                                bookingService.createBooking(request);
+                                createBookingAsTestUser(request);
 
-                        successfulBookingId.set(response.getBookingId());
+                        successfulBookingIds.add(
+                                response.getBookingId()
+                        );
 
                         successCount.incrementAndGet();
 
@@ -469,6 +542,7 @@ private Long findAvailableTestSeat() {
             System.out.println("Total Requests: " + numberOfRequests);
             System.out.println("Successful Bookings: " + successCount.get());
             System.out.println("Rejected Requests: " + rejectedCount.get());
+
             System.out.println(
                     "Unexpected Failures: " + unexpectedFailureCount.get()
             );
@@ -491,9 +565,10 @@ private Long findAvailableTestSeat() {
                     "There should be no unexpected failures."
             );
 
-            assertTrue(
-                    successfulBookingId.get() > 0,
-                    "Successful booking ID should be captured."
+            assertEquals(
+                    1,
+                    successfulBookingIds.size(),
+                    "Exactly one successful booking ID should be captured."
             );
 
             System.out.println("Concurrency protection working.");
@@ -509,21 +584,26 @@ private Long findAvailableTestSeat() {
                     executor.awaitTermination(30, TimeUnit.SECONDS);
 
             if (!workersTerminated) {
+
                 System.err.println(
                         "WARNING: Worker threads did not terminate. "
-                                + "Test booking cleanup was skipped."
+                                + "Test booking and inventory cleanup were skipped."
                 );
             }
 
             // Clean up only after every worker has stopped.
-            if (workersTerminated && successfulBookingId.get() > 0) {
+            if (workersTerminated) {
 
-                cleanupTestBooking(successfulBookingId.get());
+                for (Long bookingId : successfulBookingIds) {
 
-                System.out.println(
-                        "Cleaned up test booking ID: "
-                                + successfulBookingId.get()
-                );
+                    cleanupTestBooking(bookingId);
+
+                    System.out.println(
+                            "Cleaned up test booking ID: " + bookingId
+                    );
+                }
+
+                cleanupDedicatedTestSeat(testSeatId);
             }
         }
     }
